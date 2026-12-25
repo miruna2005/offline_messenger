@@ -16,3 +16,7 @@
 /certs/dev/
 dev-cert*.pem
 dev-cert*.crt
+
+# Keep project documentation visible to Git.
+!/AGENTS.md
+!/docs/

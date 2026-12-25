@@ -6,3 +6,8 @@ edition = "2024"
 [[bin]]
 name = "om-client"
 path = "src/main.rs"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pemfile = "2"
+thiserror = "2"

@@ -8,6 +8,9 @@ argon2.workspace = true
 om-common = { path = "../common" }
 rand_core.workspace = true
 rusqlite.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pemfile = "2"
+thiserror = "2"
 uuid.workspace = true
 
 [[bin]]
@@ -16,3 +19,6 @@ path = "src/main.rs"
 
 [lib]
 path = "src/lib.rs"
+
+[dev-dependencies]
+rcgen = "0.13"
