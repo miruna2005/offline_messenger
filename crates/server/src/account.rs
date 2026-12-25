@@ -102,7 +102,7 @@ impl AccountStore {
         self.create_user_at(username, password, created_at)
     }
 
-    fn create_user_at(
+    pub(crate) fn create_user_at(
         &self,
         username: &str,
         password: &str,
