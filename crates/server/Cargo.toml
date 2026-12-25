@@ -3,6 +3,16 @@ name = "om-server"
 version = "0.1.0"
 edition = "2024"
 
+[dependencies]
+argon2.workspace = true
+om-common = { path = "../common" }
+rand_core.workspace = true
+rusqlite.workspace = true
+uuid.workspace = true
+
 [[bin]]
 name = "om-server"
 path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"
