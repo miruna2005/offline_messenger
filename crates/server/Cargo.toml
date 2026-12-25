@@ -1,0 +1,8 @@
+[package]
+name = "om-server"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "om-server"
+path = "src/main.rs"
