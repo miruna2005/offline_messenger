@@ -16,7 +16,7 @@ skeleton  identity  crypto   online   offline   replies +
 | --- | --- | --- | --- | --- |
 | T01 | Schelet de proiect (workspace Cargo) | — | done | [`tasks/T01-project-skeleton.md`](tasks/T01-project-skeleton.md) |
 | T02 | Identitate utilizator și stocare | T01 | done | [`tasks/T02-user-identity-and-storage.md`](tasks/T02-user-identity-and-storage.md) |
-| T03 | Conexiuni criptate (TLS 1.3) | T02 | in-progress | [`tasks/T03-encrypted-connections.md`](tasks/T03-encrypted-connections.md) |
+| T03 | Conexiuni criptate (TLS 1.3) | T02 | done | [`tasks/T03-encrypted-connections.md`](tasks/T03-encrypted-connections.md) |
 | T04 | Mesagerie online | T02, T03 | todo | [`tasks/T04-online-messaging.md`](tasks/T04-online-messaging.md) |
 | T05 | Livrare offline și istoric | T04 | todo | [`tasks/T05-offline-delivery-and-history.md`](tasks/T05-offline-delivery-and-history.md) |
 | T06 | Reply-uri și integrare | T05 | todo | [`tasks/T06-replies-and-integration.md`](tasks/T06-replies-and-integration.md) |

@@ -1,6 +1,6 @@
 # T03 — Conexiuni criptate (TLS 1.3)
 
-- **Status:** in-progress
+- **Status:** done
 - **Depinde de:** T02
 - **Branch:** `feature/t03-encrypted-connections`
 
@@ -50,4 +50,4 @@ cargo test --workspace
 - 2026-12-25: Adăugate teste pentru cadre fragmentate/combinate și supradimensionate, certificat de server neîncrezut, octeți aplicație observați ca trafic TLS pe TCP și exporter TLS distinct pe două conexiuni.
 - 2026-12-25: Eliminată excluderea documentației prin reguli versionate în `.gitignore`; setul SSD și `AGENTS.md` sunt vizibile pentru Git în branch.
 - Verificări trecute după rebase (cu `$env:CARGO_INCREMENTAL = '0'` pentru a evita warning-urile de hardlink ale incremental cache-ului Windows): `cargo fmt --all --check`, `cargo check --workspace --all-targets --offline`, `cargo clippy --offline --workspace --all-targets --all-features -- -D warnings` și `cargo test --offline --workspace`.
-- Statusul rămâne `in-progress` până la integrarea în baza comună; criteriile de acceptare sunt acoperite de cod și teste pe acest branch.
+- 2026-12-25: Integrat fast-forward în `main` prin commitul `247b148`; criteriile de acceptare sunt verificate.
