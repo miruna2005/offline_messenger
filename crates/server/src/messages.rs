@@ -147,13 +147,14 @@ impl MessageStore {
                 return Err(MessageStoreError::RequestIdConflict);
             }
             let message = load_message(&transaction, &message_id)?;
+            // The contract returns the acceptance-time state on retry, which is
+            // always `pending`; the persisted `state` column is ignored here.
+            if !matches!(state.as_str(), "pending" | "delivered") {
+                return Err(MessageStoreError::CorruptIdentifier);
+            }
             return Ok(SendMessageResult {
                 message: Message { sent_at, ..message },
-                delivery_state: match state.as_str() {
-                    "pending" => DeliveryState::Pending,
-                    "delivered" => DeliveryState::Pending,
-                    _ => return Err(MessageStoreError::CorruptIdentifier),
-                },
+                delivery_state: DeliveryState::Pending,
             });
         }
 
@@ -323,6 +324,42 @@ mod tests {
             ),
             Err(MessageStoreError::RequestIdConflict)
         ));
+    }
+
+    #[test]
+    fn retry_after_delivery_returns_the_initial_pending_state() {
+        let mut store = MessageStore::in_memory().expect("message database should open");
+        let sender = Uuid::new_v4();
+        let recipient = Uuid::new_v4();
+        let client_id = Uuid::new_v4();
+        let first = store
+            .send_message(
+                sender,
+                recipient,
+                client_id,
+                "hello",
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+            .expect("message should persist");
+        store
+            .acknowledge(recipient, first.message.message_id)
+            .expect("recipient ACK should succeed");
+
+        let retry = store
+            .send_message(
+                sender,
+                recipient,
+                client_id,
+                "hello",
+                "2026-01-02T03:04:06Z",
+                None,
+            )
+            .expect("retry after delivery should succeed");
+
+        assert_eq!(retry.delivery_state, DeliveryState::Pending);
+        assert_eq!(retry.message.message_id, first.message.message_id);
+        assert_eq!(retry.message.sent_at, "2026-01-02T03:04:05Z");
     }
 
     #[test]
