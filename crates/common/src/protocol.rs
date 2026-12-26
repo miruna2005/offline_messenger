@@ -230,6 +230,26 @@ pub enum ErrorCode {
     InternalError,
 }
 
+impl ErrorCode {
+    /// Returns the stable wire representation of the error code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "INVALID_REQUEST",
+            Self::AuthRequired => "AUTH_REQUIRED",
+            Self::AuthFailed => "AUTH_FAILED",
+            Self::UsernameTaken => "USERNAME_TAKEN",
+            Self::RecipientNotFound => "RECIPIENT_NOT_FOUND",
+            Self::MessageNotFound => "MESSAGE_NOT_FOUND",
+            Self::NotAllowed => "NOT_ALLOWED",
+            Self::MessageTooLarge => "MESSAGE_TOO_LARGE",
+            Self::RequestIdConflict => "REQUEST_ID_CONFLICT",
+            Self::TooManyRequests => "TOO_MANY_REQUESTS",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+}
+
 /// Safe error payload returned to a client.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ErrorPayload {

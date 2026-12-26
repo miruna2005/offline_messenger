@@ -580,5 +580,66 @@ mod tests {
             read_server_frame(&mut bob).await,
             ServerFrame::Response { request_id, ok: true, .. } if request_id == duplicate_ack_id
         ));
+
+        let reply_request_id = Uuid::new_v4();
+        write_request(
+            &mut bob,
+            &ClientRequest::SendMessage {
+                request_id: reply_request_id,
+                client_message_id: Uuid::new_v4(),
+                recipient: "alice".into(),
+                body: "TLS reply".into(),
+                reply_to: Some(first_event_message_id),
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_server_frame(&mut bob).await,
+            ServerFrame::Response { request_id, ok: true, .. } if request_id == reply_request_id
+        ));
+        assert!(matches!(
+            read_server_frame(&mut alice).await,
+            ServerFrame::Event { message, .. }
+                if message.body == "TLS reply" && message.reply_to == Some(first_event_message_id)
+        ));
+
+        let history_request_id = Uuid::new_v4();
+        write_request(
+            &mut alice,
+            &ClientRequest::GetHistory {
+                request_id: history_request_id,
+                with_user: Some("bob".into()),
+                before: None,
+                limit: 50,
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_server_frame(&mut alice).await,
+            ServerFrame::Response {
+                request_id,
+                ok: true,
+                result: Some(result),
+                ..
+            } if request_id == history_request_id && result["messages"].as_array().unwrap().len() == 2
+        ));
+
+        let logout_request_id = Uuid::new_v4();
+        write_request(
+            &mut bob,
+            &ClientRequest::Logout {
+                request_id: logout_request_id,
+            },
+        )
+        .await;
+        assert!(matches!(
+            read_server_frame(&mut bob).await,
+            ServerFrame::Response {
+                request_id,
+                ok: true,
+                result: Some(result),
+                ..
+            } if request_id == logout_request_id && result == serde_json::json!({})
+        ));
     }
 }

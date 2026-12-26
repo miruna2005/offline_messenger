@@ -242,6 +242,37 @@ impl MessageStore {
         Ok(())
     }
 
+    /// Derives the other conversation participant for an authorized reply.
+    pub fn reply_recipient(
+        &self,
+        sender_id: Uuid,
+        target_message_id: Uuid,
+    ) -> Result<Uuid, MessageStoreError> {
+        let participants = self
+            .connection
+            .query_row(
+                "SELECT sender_id, recipient_id FROM messages WHERE message_id = ?1",
+                [target_message_id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((original_sender, original_recipient)) = participants else {
+            return Err(MessageStoreError::NotFound);
+        };
+        let original_sender =
+            Uuid::parse_str(&original_sender).map_err(|_| MessageStoreError::CorruptIdentifier)?;
+        let original_recipient = Uuid::parse_str(&original_recipient)
+            .map_err(|_| MessageStoreError::CorruptIdentifier)?;
+        if sender_id == original_sender {
+            Ok(original_recipient)
+        } else if sender_id == original_recipient {
+            Ok(original_sender)
+        } else {
+            // Treat inaccessible IDs like missing IDs to avoid disclosing messages.
+            Err(MessageStoreError::NotFound)
+        }
+    }
+
     /// Lists pending messages for one recipient in stable ascending order.
     pub fn pending_messages(&self, recipient_id: Uuid) -> Result<Vec<Message>, MessageStoreError> {
         let mut statement = self.connection.prepare(
@@ -607,6 +638,46 @@ mod tests {
         assert!(matches!(
             store.get_history(carol, None, Some(ids[0]), 2),
             Err(MessageStoreError::InvalidCursor)
+        ));
+    }
+
+    #[test]
+    fn reply_recipient_is_derived_for_either_participant_only() {
+        let mut store = MessageStore::in_memory().expect("message database should open");
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let outsider = Uuid::new_v4();
+        let message = store
+            .send_message(
+                alice,
+                bob,
+                Uuid::new_v4(),
+                "target",
+                "2026-01-02T03:04:05Z",
+                None,
+            )
+            .expect("target message should persist")
+            .message;
+
+        assert_eq!(
+            store
+                .reply_recipient(alice, message.message_id)
+                .expect("sender should be able to reply"),
+            bob
+        );
+        assert_eq!(
+            store
+                .reply_recipient(bob, message.message_id)
+                .expect("recipient should be able to reply"),
+            alice
+        );
+        assert!(matches!(
+            store.reply_recipient(outsider, message.message_id),
+            Err(MessageStoreError::NotFound)
+        ));
+        assert!(matches!(
+            store.reply_recipient(alice, Uuid::new_v4()),
+            Err(MessageStoreError::NotFound)
         ));
     }
 }

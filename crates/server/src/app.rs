@@ -221,7 +221,9 @@ impl AppState {
                         "Authentication required.",
                     );
                 };
-                if client_message_id.get_version_num() != 4 || reply_to.is_some() {
+                if client_message_id.get_version_num() != 4
+                    || reply_to.is_some_and(|message_id| message_id.get_version_num() != 4)
+                {
                     return failure(request_id, ErrorCode::InvalidRequest, "Invalid request.");
                 }
                 if body.len() > 8_192 {
@@ -236,14 +238,22 @@ impl AppState {
                 {
                     return failure(request_id, ErrorCode::InvalidRequest, "Invalid request.");
                 }
-                let recipient_user = match self.accounts.lock() {
-                    Ok(accounts) => match accounts.find_user_by_username(&recipient) {
-                        Ok(Some(user)) => user,
-                        Ok(None) => {
+                let recipient_id = if let Some(target_message_id) = reply_to {
+                    match self
+                        .messages
+                        .lock()
+                        .map_err(|_| AppStateError::Lock)
+                        .and_then(|messages| {
+                            messages
+                                .reply_recipient(sender.user_id, target_message_id)
+                                .map_err(AppStateError::Messages)
+                        }) {
+                        Ok(recipient_id) => recipient_id,
+                        Err(AppStateError::Messages(MessageStoreError::NotFound)) => {
                             return failure(
                                 request_id,
-                                ErrorCode::RecipientNotFound,
-                                "Recipient was not found.",
+                                ErrorCode::MessageNotFound,
+                                "Reply target was not found.",
                             );
                         }
                         Err(_) => {
@@ -253,13 +263,33 @@ impl AppState {
                                 "Internal server error.",
                             );
                         }
-                    },
-                    Err(_) => {
-                        return failure(
-                            request_id,
-                            ErrorCode::InternalError,
-                            "Internal server error.",
-                        );
+                    }
+                } else {
+                    match self.accounts.lock() {
+                        Ok(accounts) => match accounts.find_user_by_username(&recipient) {
+                            Ok(Some(user)) => user.user_id,
+                            Ok(None) => {
+                                return failure(
+                                    request_id,
+                                    ErrorCode::RecipientNotFound,
+                                    "Recipient was not found.",
+                                );
+                            }
+                            Err(_) => {
+                                return failure(
+                                    request_id,
+                                    ErrorCode::InternalError,
+                                    "Internal server error.",
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            return failure(
+                                request_id,
+                                ErrorCode::InternalError,
+                                "Internal server error.",
+                            );
+                        }
                     }
                 };
                 let sent_at =
@@ -281,11 +311,11 @@ impl AppState {
                         messages
                             .send_message(
                                 sender.user_id,
-                                recipient_user.user_id,
+                                recipient_id,
                                 client_message_id,
                                 &body,
                                 &sent_at,
-                                None,
+                                reply_to,
                             )
                             .map_err(AppStateError::Messages)
                     });
@@ -293,7 +323,7 @@ impl AppState {
                     Ok(result) => {
                         let event = ServerFrame::message_delivery(result.message.clone());
                         if let Ok(online) = self.online.lock()
-                            && let Some(connections) = online.get(&recipient_user.user_id)
+                            && let Some(connections) = online.get(&recipient_id)
                         {
                             for connection in connections.values() {
                                 let _ = connection.send(event.clone());
@@ -312,6 +342,11 @@ impl AppState {
                         request_id,
                         ErrorCode::RequestIdConflict,
                         "Client message ID conflicts with existing request.",
+                    ),
+                    Err(AppStateError::Messages(MessageStoreError::NotFound)) => failure(
+                        request_id,
+                        ErrorCode::MessageNotFound,
+                        "Reply target was not found.",
                     ),
                     Err(_) => failure(
                         request_id,
@@ -920,18 +955,41 @@ mod tests {
             login.response,
             ServerFrame::Response { ok: true, .. }
         ));
-        assert!(matches!(
-            reconnected_receiver.try_recv(),
-            Ok(ServerFrame::Event { message, .. }) if message.message_id == message_id
-        ));
+        let first_delivery_id = match reconnected_receiver.try_recv() {
+            Ok(ServerFrame::Event { message, .. }) => message.message_id,
+            _ => panic!("pending message should be delivered after login"),
+        };
+        assert_eq!(first_delivery_id, message_id);
+        app.disconnect(&reconnected_bob);
 
+        let (retry_events, mut retry_receiver) = mpsc::unbounded_channel();
+        let mut retry_bob = session();
+        let retry_login = app.handle_request(
+            &mut retry_bob,
+            ClientRequest::Login {
+                request_id: Uuid::new_v4(),
+                username: "bob".into(),
+                password: "correct horse battery".into(),
+            },
+            &retry_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            retry_login.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+        assert!(matches!(
+            retry_receiver.try_recv(),
+            Ok(ServerFrame::Event { message, .. }) if message.message_id == first_delivery_id
+        ));
         let ack = app.handle_request(
-            &mut reconnected_bob,
+            &mut retry_bob,
             ClientRequest::AckMessage {
                 request_id: Uuid::new_v4(),
                 message_id,
             },
-            &reconnected_events,
+            &retry_events,
             now,
             fixed_server_time(),
         );
@@ -939,7 +997,7 @@ mod tests {
             ack.response,
             ServerFrame::Response { ok: true, .. }
         ));
-        app.disconnect(&reconnected_bob);
+        app.disconnect(&retry_bob);
 
         let (next_events, mut next_receiver) = mpsc::unbounded_channel();
         let mut next_bob = session();
@@ -1130,5 +1188,158 @@ mod tests {
         }
 
         std::fs::remove_file(path).expect("temporary database should be removed");
+    }
+
+    #[test]
+    fn replies_derive_the_other_participant_and_reject_inaccessible_targets() {
+        let app = AppState::in_memory().expect("application stores should open");
+        let (alice_events, mut alice_receiver) = mpsc::unbounded_channel();
+        let (bob_events, mut bob_receiver) = mpsc::unbounded_channel();
+        let (charlie_events, mut charlie_receiver) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut alice = session();
+        let mut bob = session();
+        let mut charlie = session();
+        for (connection, events, username) in [
+            (&mut alice, &alice_events, "alice"),
+            (&mut bob, &bob_events, "bob"),
+            (&mut charlie, &charlie_events, "charlie"),
+        ] {
+            let response = app.handle_request(
+                connection,
+                ClientRequest::Register {
+                    request_id: Uuid::new_v4(),
+                    username: username.into(),
+                    password: "correct horse battery".into(),
+                },
+                events,
+                now,
+                fixed_server_time(),
+            );
+            assert!(matches!(
+                response.response,
+                ServerFrame::Response { ok: true, .. }
+            ));
+        }
+
+        let target = app.handle_request(
+            &mut alice,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "bob".into(),
+                body: "original message".into(),
+                reply_to: None,
+            },
+            &alice_events,
+            now,
+            fixed_server_time(),
+        );
+        let target_id = match target.response {
+            ServerFrame::Response {
+                result: Some(result),
+                ..
+            } => result["message_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+            _ => panic!("target message should be accepted"),
+        };
+        assert!(matches!(
+            bob_receiver.try_recv(),
+            Ok(ServerFrame::Event { message, .. }) if message.message_id == target_id
+        ));
+
+        let alice_reply = app.handle_request(
+            &mut alice,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "charlie".into(),
+                body: "reply from the author".into(),
+                reply_to: Some(target_id),
+            },
+            &alice_events,
+            now,
+            fixed_server_time(),
+        );
+        let alice_reply_id = match alice_reply.response {
+            ServerFrame::Response {
+                ok: true,
+                result: Some(result),
+                ..
+            } => result["message_id"]
+                .as_str()
+                .unwrap()
+                .parse::<Uuid>()
+                .unwrap(),
+            _ => panic!("reply should be accepted"),
+        };
+        assert!(matches!(
+            bob_receiver.try_recv(),
+            Ok(ServerFrame::Event { message, .. })
+                if message.message_id == alice_reply_id && message.reply_to == Some(target_id)
+        ));
+        assert!(charlie_receiver.try_recv().is_err());
+
+        let bob_reply = app.handle_request(
+            &mut bob,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "alice".into(),
+                body: "reply from the recipient".into(),
+                reply_to: Some(target_id),
+            },
+            &bob_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            bob_reply.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+        assert!(matches!(
+            alice_receiver.try_recv(),
+            Ok(ServerFrame::Event { message, .. }) if message.reply_to == Some(target_id)
+        ));
+
+        let inaccessible = app.handle_request(
+            &mut charlie,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "alice".into(),
+                body: "must not be created".into(),
+                reply_to: Some(target_id),
+            },
+            &charlie_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            inaccessible.response,
+            ServerFrame::Response {
+                ok: false,
+                error: Some(ref error),
+                ..
+            } if error.code == ErrorCode::MessageNotFound
+        ));
+        assert!(alice_receiver.try_recv().is_err());
+        assert!(bob_receiver.try_recv().is_err());
+        assert!(charlie_receiver.try_recv().is_err());
+        let history = app
+            .messages
+            .lock()
+            .expect("message store should remain available")
+            .get_history(
+                alice.user.as_ref().unwrap().user_id,
+                Some(bob.user.as_ref().unwrap().user_id),
+                None,
+                100,
+            )
+            .expect("conversation history should load");
+        assert_eq!(history.messages.len(), 3);
     }
 }
