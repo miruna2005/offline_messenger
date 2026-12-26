@@ -148,6 +148,15 @@ pub enum ClientRequest {
     },
     /// Confirm receipt of a message addressed to the authenticated user.
     AckMessage { request_id: Uuid, message_id: Uuid },
+    /// Fetch an authorized, stably paginated message history.
+    GetHistory {
+        request_id: Uuid,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        with_user: Option<String>,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        before: Option<Uuid>,
+        limit: u64,
+    },
     /// Close the authenticated session.
     Logout { request_id: Uuid },
 }
@@ -160,6 +169,7 @@ impl ClientRequest {
             | Self::Login { request_id, .. }
             | Self::SendMessage { request_id, .. }
             | Self::AckMessage { request_id, .. }
+            | Self::GetHistory { request_id, .. }
             | Self::Logout { request_id } => *request_id,
         }
     }
@@ -392,6 +402,22 @@ mod tests {
             ",\"reply_to\":null,\"user_id\":\"spoofed\"",
         );
         assert!(serde_json::from_str::<ClientRequest>(&unknown_field).is_err());
+    }
+
+    #[test]
+    fn history_request_requires_nullable_filter_and_cursor() {
+        let valid = format!(
+            "{{\"type\":\"get_history\",\"request_id\":\"{}\",\"with_user\":null,\"before\":null,\"limit\":101}}",
+            Uuid::new_v4()
+        );
+        assert!(serde_json::from_str::<ClientRequest>(&valid).is_ok());
+        assert!(
+            serde_json::from_str::<ClientRequest>(&valid.replace(",\"before\":null", "")).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ClientRequest>(&valid.replace(",\"with_user\":null", ""))
+                .is_err()
+        );
     }
 
     #[test]

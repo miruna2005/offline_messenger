@@ -365,6 +365,85 @@ impl AppState {
                     ),
                 }
             }
+            ClientRequest::GetHistory {
+                with_user,
+                before,
+                limit,
+                ..
+            } => {
+                let Some(user) = session.user.as_ref() else {
+                    return failure(
+                        request_id,
+                        ErrorCode::AuthRequired,
+                        "Authentication required.",
+                    );
+                };
+                if !(1..=100).contains(&limit)
+                    || before.is_some_and(|message_id| message_id.get_version_num() != 4)
+                    || with_user.as_deref().is_some_and(|username| {
+                        om_common::validation::validate_username(username).is_err()
+                    })
+                {
+                    return failure(request_id, ErrorCode::InvalidRequest, "Invalid request.");
+                }
+                let with_user_id = match with_user {
+                    Some(username) => match self.accounts.lock() {
+                        Ok(accounts) => match accounts.find_user_by_username(&username) {
+                            Ok(Some(other)) => Some(other.user_id),
+                            Ok(None) => {
+                                return failure(
+                                    request_id,
+                                    ErrorCode::RecipientNotFound,
+                                    "User was not found.",
+                                );
+                            }
+                            Err(_) => {
+                                return failure(
+                                    request_id,
+                                    ErrorCode::InternalError,
+                                    "Internal server error.",
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            return failure(
+                                request_id,
+                                ErrorCode::InternalError,
+                                "Internal server error.",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let result = self
+                    .messages
+                    .lock()
+                    .map_err(|_| AppStateError::Lock)
+                    .and_then(|messages| {
+                        messages
+                            .get_history(user.user_id, with_user_id, before, limit as u16)
+                            .map_err(AppStateError::Messages)
+                    });
+                match result {
+                    Ok(page) => success(
+                        request_id,
+                        serde_json::json!({
+                            "messages": page.messages,
+                            "next_before": page.next_before,
+                        }),
+                    ),
+                    Err(AppStateError::Messages(MessageStoreError::InvalidCursor)) => failure(
+                        request_id,
+                        ErrorCode::InvalidRequest,
+                        "Invalid history cursor.",
+                    ),
+                    Err(_) => failure(
+                        request_id,
+                        ErrorCode::InternalError,
+                        "Internal server error.",
+                    ),
+                }
+            }
             ClientRequest::Logout { .. } => {
                 if session.user.is_none() {
                     return failure(
@@ -402,12 +481,20 @@ impl AppState {
         user: User,
         events: &UnboundedSender<ServerFrame>,
     ) -> Result<(), AppStateError> {
-        self.online
+        let mut online = self.online.lock().map_err(|_| AppStateError::Lock)?;
+        let pending = self
+            .messages
             .lock()
             .map_err(|_| AppStateError::Lock)?
+            .pending_messages(user.user_id)
+            .map_err(AppStateError::Messages)?;
+        online
             .entry(user.user_id)
             .or_default()
             .insert(session.connection_id, events.clone());
+        for message in pending {
+            let _ = events.send(ServerFrame::message_delivery(message));
+        }
         session.user = Some(user);
         Ok(())
     }
@@ -424,7 +511,9 @@ fn request_bucket_keys(session: &Session, request: &ClientRequest) -> Vec<Bucket
                 keys.push(BucketKey::Sender(user.user_id));
             }
         }
-        ClientRequest::AckMessage { .. } | ClientRequest::Logout { .. } => {}
+        ClientRequest::AckMessage { .. }
+        | ClientRequest::GetHistory { .. }
+        | ClientRequest::Logout { .. } => {}
     }
     keys
 }
@@ -612,6 +701,12 @@ mod tests {
                 request_id: Uuid::new_v4(),
                 message_id: Uuid::new_v4(),
             },
+            ClientRequest::GetHistory {
+                request_id: Uuid::new_v4(),
+                with_user: None,
+                before: None,
+                limit: 50,
+            },
             ClientRequest::Logout {
                 request_id: Uuid::new_v4(),
             },
@@ -750,5 +845,290 @@ mod tests {
                 ..
             } if error.code == ErrorCode::RateLimited
         ));
+    }
+
+    #[test]
+    fn pending_messages_are_replayed_after_login_until_acknowledged() {
+        let app = AppState::in_memory().expect("application stores should open");
+        let (alice_events, _alice_receiver) = mpsc::unbounded_channel();
+        let (bob_events, mut bob_receiver) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut alice = session();
+        let mut bob = session();
+        for (connection, events, username) in [
+            (&mut alice, &alice_events, "alice"),
+            (&mut bob, &bob_events, "bob"),
+        ] {
+            let response = app.handle_request(
+                connection,
+                ClientRequest::Register {
+                    request_id: Uuid::new_v4(),
+                    username: username.into(),
+                    password: "correct horse battery".into(),
+                },
+                events,
+                now,
+                fixed_server_time(),
+            );
+            assert!(matches!(
+                response.response,
+                ServerFrame::Response { ok: true, .. }
+            ));
+        }
+        app.disconnect(&bob);
+
+        let accepted = app.handle_request(
+            &mut alice,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "bob".into(),
+                body: "offline hello".into(),
+                reply_to: None,
+            },
+            &alice_events,
+            now,
+            fixed_server_time(),
+        );
+        let message_id = match accepted.response {
+            ServerFrame::Response {
+                ok: true,
+                result: Some(result),
+                ..
+            } => result["message_id"]
+                .as_str()
+                .expect("accepted message should include an ID")
+                .parse::<Uuid>()
+                .expect("message ID should be valid"),
+            _ => panic!("offline message should be accepted"),
+        };
+
+        let (reconnected_events, mut reconnected_receiver) = mpsc::unbounded_channel();
+        let mut reconnected_bob = session();
+        let login = app.handle_request(
+            &mut reconnected_bob,
+            ClientRequest::Login {
+                request_id: Uuid::new_v4(),
+                username: "bob".into(),
+                password: "correct horse battery".into(),
+            },
+            &reconnected_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            login.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+        assert!(matches!(
+            reconnected_receiver.try_recv(),
+            Ok(ServerFrame::Event { message, .. }) if message.message_id == message_id
+        ));
+
+        let ack = app.handle_request(
+            &mut reconnected_bob,
+            ClientRequest::AckMessage {
+                request_id: Uuid::new_v4(),
+                message_id,
+            },
+            &reconnected_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            ack.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+        app.disconnect(&reconnected_bob);
+
+        let (next_events, mut next_receiver) = mpsc::unbounded_channel();
+        let mut next_bob = session();
+        let login = app.handle_request(
+            &mut next_bob,
+            ClientRequest::Login {
+                request_id: Uuid::new_v4(),
+                username: "bob".into(),
+                password: "correct horse battery".into(),
+            },
+            &next_events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            login.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+        assert!(next_receiver.try_recv().is_err());
+        assert!(bob_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn history_is_authorized_and_validates_user_and_cursor() {
+        let app = AppState::in_memory().expect("application stores should open");
+        let (events, _receiver) = mpsc::unbounded_channel();
+        let now = Instant::now();
+        let mut alice = session();
+        let mut bob = session();
+        for (connection, username) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+            let response = app.handle_request(
+                connection,
+                ClientRequest::Register {
+                    request_id: Uuid::new_v4(),
+                    username: username.into(),
+                    password: "correct horse battery".into(),
+                },
+                &events,
+                now,
+                fixed_server_time(),
+            );
+            assert!(matches!(
+                response.response,
+                ServerFrame::Response { ok: true, .. }
+            ));
+        }
+        let sent = app.handle_request(
+            &mut alice,
+            ClientRequest::SendMessage {
+                request_id: Uuid::new_v4(),
+                client_message_id: Uuid::new_v4(),
+                recipient: "bob".into(),
+                body: "history body".into(),
+                reply_to: None,
+            },
+            &events,
+            now,
+            fixed_server_time(),
+        );
+        let message_id: Uuid = match sent.response {
+            ServerFrame::Response {
+                result: Some(result),
+                ..
+            } => result["message_id"].as_str().unwrap().parse().unwrap(),
+            _ => panic!("message should be accepted"),
+        };
+        let page = app.handle_request(
+            &mut bob,
+            ClientRequest::GetHistory {
+                request_id: Uuid::new_v4(),
+                with_user: Some("ALICE".into()),
+                before: None,
+                limit: 50,
+            },
+            &events,
+            now,
+            fixed_server_time(),
+        );
+        assert!(matches!(
+            page.response,
+            ServerFrame::Response { ok: true, .. }
+        ));
+
+        for (with_user, before, limit, expected) in [
+            (
+                Some("missing".into()),
+                None,
+                50,
+                ErrorCode::RecipientNotFound,
+            ),
+            (None, Some(Uuid::new_v4()), 50, ErrorCode::InvalidRequest),
+            (None, None, 0, ErrorCode::InvalidRequest),
+        ] {
+            let result = app.handle_request(
+                &mut bob,
+                ClientRequest::GetHistory {
+                    request_id: Uuid::new_v4(),
+                    with_user,
+                    before,
+                    limit,
+                },
+                &events,
+                now,
+                fixed_server_time(),
+            );
+            assert!(matches!(
+                result.response,
+                ServerFrame::Response {
+                    ok: false,
+                    error: Some(ref error),
+                    ..
+                } if error.code == expected
+            ));
+        }
+        assert_ne!(message_id, Uuid::nil());
+    }
+
+    #[test]
+    fn pending_delivery_survives_server_state_restart() {
+        let path = std::env::temp_dir().join(format!("om-server-{}.sqlite3", Uuid::new_v4()));
+        let message_id: Uuid;
+        {
+            let app = AppState::open(&path).expect("file-backed application should open");
+            let (events, _receiver) = mpsc::unbounded_channel();
+            let now = Instant::now();
+            let mut alice = session();
+            let mut bob = session();
+            for (connection, username) in [(&mut alice, "alice"), (&mut bob, "bob")] {
+                app.handle_request(
+                    connection,
+                    ClientRequest::Register {
+                        request_id: Uuid::new_v4(),
+                        username: username.into(),
+                        password: "correct horse battery".into(),
+                    },
+                    &events,
+                    now,
+                    fixed_server_time(),
+                );
+            }
+            app.disconnect(&bob);
+            let accepted = app.handle_request(
+                &mut alice,
+                ClientRequest::SendMessage {
+                    request_id: Uuid::new_v4(),
+                    client_message_id: Uuid::new_v4(),
+                    recipient: "bob".into(),
+                    body: "persist across restart".into(),
+                    reply_to: None,
+                },
+                &events,
+                now,
+                fixed_server_time(),
+            );
+            message_id = match accepted.response {
+                ServerFrame::Response {
+                    result: Some(result),
+                    ..
+                } => result["message_id"].as_str().unwrap().parse().unwrap(),
+                _ => panic!("offline message should be accepted"),
+            };
+        }
+
+        {
+            let app = AppState::open(&path).expect("application should reopen after restart");
+            let (events, mut receiver) = mpsc::unbounded_channel();
+            let mut bob = session();
+            let login = app.handle_request(
+                &mut bob,
+                ClientRequest::Login {
+                    request_id: Uuid::new_v4(),
+                    username: "bob".into(),
+                    password: "correct horse battery".into(),
+                },
+                &events,
+                Instant::now(),
+                fixed_server_time(),
+            );
+            assert!(matches!(
+                login.response,
+                ServerFrame::Response { ok: true, .. }
+            ));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(ServerFrame::Event { message, .. })
+                    if message.message_id == message_id && message.body == "persist across restart"
+            ));
+        }
+
+        std::fs::remove_file(path).expect("temporary database should be removed");
     }
 }

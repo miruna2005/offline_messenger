@@ -77,9 +77,10 @@ pub async fn run_connection(
     }));
     let mut active_requests = ActiveRequests::default();
     let mut queued_requests = VecDeque::new();
+    let mut deferred_events = VecDeque::new();
     let mut processing = false;
 
-    loop {
+    'connection: loop {
         tokio::select! {
             incoming = incoming_rx.recv() => {
                 match incoming {
@@ -130,10 +131,12 @@ pub async fn run_connection(
                 }
             }
             event = events_rx.recv() => {
-                if let Some(event) = event
-                    && write_frame_async(&mut writer, &event).await.is_err()
-                {
-                    break;
+                if let Some(event) = event {
+                    if processing {
+                        deferred_events.push_back(event);
+                    } else if write_frame_async(&mut writer, &event).await.is_err() {
+                        break;
+                    }
                 }
             }
             completion = completions_rx.recv() => {
@@ -147,6 +150,11 @@ pub async fn run_connection(
                     break;
                 }
                 processing = false;
+                while let Some(event) = deferred_events.pop_front() {
+                    if write_frame_async(&mut writer, &event).await.is_err() {
+                        break 'connection;
+                    }
+                }
                 start_next_request(
                     &mut queued_requests,
                     &mut processing,
